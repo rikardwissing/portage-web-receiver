@@ -2,7 +2,7 @@
 
 This repository owns both public pieces of remote browser casting:
 
-- `index.html` is the receiver deployed at `https://tv.rikard.dev`.
+- `index.html` is the receiver deployed at `https://tv.portageplayer.com`.
 - `signal/` is the Cloudflare Worker deployed at
   `https://plexcast-signal.rikard-wissing.workers.dev`.
 
@@ -78,7 +78,9 @@ npm run deploy:production
 ```
 
 After the production health/protocol checks pass, push this repository's page
-changes and wait for GitHub Pages at `tv.rikard.dev`. The Durable Object design
+changes and verify GitHub Pages at `tv.portageplayer.com`. The legacy hostname
+`tv.rikard.dev` serves the same deployment through Cloudflare for existing
+app installations and saved links. The Durable Object design
 assumes a Workers Paid account and removes the former KV daily-write quota from
 the signaling hot path.
 

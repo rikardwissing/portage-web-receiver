@@ -105,7 +105,7 @@ describe("signal worker", () => {
     await put.text();
 
     const offer = await exports.default.fetch(new Request("https://signal.test/rtc/offer/legacy-room", {
-      headers: { Origin: "https://tv.rikard.dev" },
+      headers: { Origin: "https://tv.portageplayer.com" },
     }));
     expect(await offer.text()).toBe("legacy-offer");
 
@@ -130,7 +130,7 @@ describe("signal worker", () => {
 
     const offer = await exports.default.fetch(new Request(
       "https://signal.test/rtc/offer/new-sender-old-viewer",
-      { headers: { Origin: "https://tv.rikard.dev" } },
+      { headers: { Origin: "https://tv.portageplayer.com" } },
     ));
     expect(await offer.text()).toBe("bridge-offer");
 
@@ -171,11 +171,11 @@ describe("signal worker", () => {
     viewer.close(1000, "done");
 
     const beacon = await exports.default.fetch(new Request("https://signal.test/rtc/offer/p-old-token", {
-      method: "PUT", body: "1", headers: { Origin: "https://tv.rikard.dev" },
+      method: "PUT", body: "1", headers: { Origin: "https://tv.portageplayer.com" },
     }));
     await beacon.text();
     const browserPoll = await exports.default.fetch(new Request("https://signal.test/rtc/offer/p-old-token", {
-      headers: { Origin: "https://tv.rikard.dev" },
+      headers: { Origin: "https://tv.portageplayer.com" },
     }));
     expect(browserPoll.status).toBe(404);
     await browserPoll.text();
@@ -183,7 +183,7 @@ describe("signal worker", () => {
     expect(await presence.json()).toEqual({ online: true });
 
     const clear = await exports.default.fetch(new Request("https://signal.test/rtc/offer/p-old-token", {
-      method: "POST", body: "", headers: { Origin: "https://tv.rikard.dev" },
+      method: "POST", body: "", headers: { Origin: "https://tv.portageplayer.com" },
     }));
     await clear.text();
     presence = await exports.default.fetch("https://signal.test/rtc/presence/p-old-token");
