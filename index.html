@@ -541,16 +541,16 @@
      2026-08-13.12" while executing the .11 engine, which sent me chasing a
      performance result the deployed code could not have produced. A version
      that doesn't prove which code ran is worse than none. -->
-<script src="tv-polyfills.js?v=2026-11-26.4"></script>
-<script src="mp4box.all.min.js?v=2026-11-26.4"></script>
+<script src="tv-polyfills.js?v=2026-12-04.1"></script>
+<script src="mp4box.all.min.js?v=2026-12-04.1"></script>
 <!-- The MSE engine, shared verbatim with the LAN receiver: hand-built init
      segments, keyframe-cut fragments, per-SourceBuffer mfhd sequences. -->
-<script src="tv-mse.js?v=2026-11-26.4"></script>
-<script src="mkv-engine.js?v=2026-11-26.4"></script>
-<script src="tv-capabilities.js?v=2026-11-26.4"></script>
-<script src="subtitle-text.js?v=2026-11-26.4"></script>
-<script src="subtitle-pictures.js?v=2026-11-26.4"></script>
-<script src="watch-lines.js?v=2026-12-02.1"></script>
+<script src="tv-mse.js?v=2026-12-04.1"></script>
+<script src="mkv-engine.js?v=2026-12-04.1"></script>
+<script src="tv-capabilities.js?v=2026-12-04.1"></script>
+<script src="subtitle-text.js?v=2026-12-04.1"></script>
+<script src="subtitle-pictures.js?v=2026-12-04.1"></script>
+<script src="watch-lines.js?v=2026-12-04.1"></script>
 <script>
 (function () {
   "use strict";
@@ -598,7 +598,6 @@
   // A channel opened at least once — turns later failures from "can't traverse
   // NAT" advice into "lost the sender".
   var wasConnected = false;
-  var everOpened = false;
   var preferLegacyOffer = false;
   // Set by the landing: puts the page back into paired-listening after a cast
   // ends. Null on code/deep-link sessions.
@@ -616,6 +615,7 @@
   var reconnecting = false;
   var reconnectGen = 0;   // bumped per drop; a superseded loop bails
   var RECONNECT_WINDOW_MS = 5 * 60 * 1000;
+  var HANDSHAKE_TIMEOUT_MS = 45000;
   // Set when the sender deliberately ends the cast ({t:"stop"}) — then a channel
   // close is expected and we should NOT try to reconnect.
   var stopped = false;
@@ -671,7 +671,7 @@
   /* Bumped on every receiver change — the corner badge and the hello both
      carry it, so "is the TV running the latest?" is answerable at a glance
      (and from the sender's diagnostics log). */
-  window.RECEIVER_VERSION = "2026-12-02.1";
+  window.RECEIVER_VERSION = "2026-12-04.1";
   /* Fill the badge HERE, not from an inline script beside the div — that one
      ran before this block defined the version and stamped an empty corner. */
   try { document.getElementById("receiver-version").textContent = window.RECEIVER_VERSION; } catch (e) {}
@@ -756,6 +756,8 @@
     this.ready = false;
     this.retry = 500;
     this.offers = [];
+    this.latestGeneration = null;
+    this.pendingAnswer = null;
     this.offerWaiters = [];
     this.readyWaiters = [];
     this.open();
@@ -768,6 +770,7 @@
                            "?role=viewer&session=" + encodeURIComponent(self.session)));
     self.socket = ws;
     ws.onmessage = function (event) {
+      if (self.socket !== ws || self.closed) return;
       var message;
       try { message = JSON.parse(event.data); } catch (e) { return; }
       if (message.type === "ready") {
@@ -777,18 +780,28 @@
         var waiting = self.readyWaiters.splice(0);
         waiting.forEach(function (pending) { pending.resolve(); });
       } else if (message.type === "offer" && message.sdp && message.generation) {
+        if (self.latestGeneration === message.generation) return;
+        self.latestGeneration = message.generation;
         var offer = { sdp: message.sdp, generation: message.generation };
         self.offers = [offer];   // only the newest generation can be answered
         var waiter = self.offerWaiters.shift();
         if (waiter) waiter.resolve(self.offers.shift());
         self.onOffer(offer, self);
+      } else if (message.type === "ack" && message.action === "answer") {
+        if (self.pendingAnswer && self.pendingAnswer.generation === message.generation) self.finishAnswer();
+      } else if (message.type === "error" && message.code === "stale_generation") {
+        self.finishAnswer({ retry: true, why: "Portage replaced this connection offer." });
       } else if (message.type === "error") {
+        self.finishAnswer(new Error(message.message || "The signaling service rejected the answer."));
         self.onState(message.message || "The signaling service rejected this connection.");
       }
     };
     ws.onclose = function () {
       if (self.socket !== ws || self.closed) return;
       self.ready = false;
+      self.latestGeneration = null;
+      self.offers = [];
+      self.finishAnswer({ retry: true, why: "Reconnecting to the signaling service." });
       self.onState("Signaling is unavailable. Retrying…");
       var delay = self.retry;
       self.retry = Math.min(Math.round(self.retry * 1.7), 8000);
@@ -804,7 +817,7 @@
       self.readyWaiters.push({ resolve: resolve, reject: reject });
     });
   };
-  SignalSocket.prototype.waitForOffer = function () {
+  SignalSocket.prototype.waitForOffer = function (timeout) {
     var self = this;
     if (self.offers.length) return Promise.resolve(self.offers.shift());
     return new Promise(function (resolve, reject) {
@@ -814,20 +827,45 @@
         var i = self.offerWaiters.indexOf(pending);
         if (i >= 0) {
           self.offerWaiters.splice(i, 1);
-          reject(new Error("The app hasn’t published a connection offer yet."));
+          var error = new Error("The app hasn’t published a connection offer yet.");
+          error.waitingForOffer = true;
+          reject(error);
         }
-      }, 20000);
+      }, timeout);
     });
   };
   SignalSocket.prototype.answer = function (generation, sdp) {
     var self = this;
     return self.whenReady().then(function () {
-      self.socket.send(JSON.stringify({ type: "answer", generation: generation, sdp: sdp }));
+      if (self.latestGeneration !== generation) throw { retry: true, why: "Portage replaced this connection offer." };
+      if (self.pendingAnswer) {
+        var tryAfterReply = function () { return self.answer(generation, sdp); };
+        return self.pendingAnswer.result.then(tryAfterReply, tryAfterReply);
+      }
+      var result = new Promise(function (resolve, reject) {
+        var ws = self.socket;
+        // Replies to answers are ordered on this socket. On a lost reply,
+        // reconnect before another answer can be mistaken for this one.
+        var timer = setTimeout(function () { ws.close(); }, 8000);
+        self.pendingAnswer = { generation: generation, resolve: resolve, reject: reject, timer: timer };
+        try { ws.send(JSON.stringify({ type: "answer", generation: generation, sdp: sdp })); }
+        catch (e) { self.finishAnswer(e); }
+      });
+      if (self.pendingAnswer) self.pendingAnswer.result = result;
+      return result;
     });
+  };
+  SignalSocket.prototype.finishAnswer = function (error) {
+    var pending = this.pendingAnswer;
+    if (!pending) return;
+    this.pendingAnswer = null;
+    clearTimeout(pending.timer);
+    if (error) pending.reject(error); else pending.resolve();
   };
   SignalSocket.prototype.close = function () {
     this.closed = true;
     this.ready = false;
+    this.finishAnswer(new Error("signaling closed"));
     try { if (this.socket) this.socket.close(1000, "leaving"); } catch (e) {}
     this.offerWaiters.splice(0).forEach(function (waiter) { waiter.reject(new Error("signaling closed")); });
     this.readyWaiters.splice(0).forEach(function (pending) { pending.reject(new Error("signaling closed")); });
@@ -1011,18 +1049,13 @@
   }
 
   // ---- Signalling offer/answer over the room socket -------------------------
-  function getOffer() {
+  function signalForRoom() {
     if (!activeSignal || activeSignal.room !== room) {
       if (activeSignal) activeSignal.close();
       activeSignal = new SignalSocket(room, null, activeSignalState);
     }
-    return activeSignal.waitForOffer();
+    return activeSignal;
   }
-  function postAnswer(blob, generation) {
-    if (!activeSignal) return Promise.reject(new Error("Signaling connection closed"));
-    return activeSignal.answer(generation, blob);
-  }
-
   // ---- Data-channel request/response ----------------------------------------
   // Requests are JSON {t:"req",id,path,start?,end?}; the phone replies with a
   // JSON {t:"res",id,status,len,ctype} header then binary body chunks (4-byte
@@ -2896,30 +2929,23 @@
      and no RTP ever flows. Dropping it costs a modern engine nothing, so it is
      removed unconditionally rather than as a fallback — a fallback would be
      dead code, since the failure it guards against kills the parse outright. */
-  /* A server-reflexive candidate carries the address the far side of the NAT
-     sees — the device's public IP. Comparing ours against the sender's settles
-     the question that changes the diagnosis completely. The SAME public IP means
-     both devices sit behind one router, so a host-to-host path exists and a
-     failure means the router refuses to bridge its own clients (AP / client
-     isolation, usual on guest networks). DIFFERENT public IPs means a real NAT
-     traversal, which STUN alone cannot always achieve — a phone on cellular is
-     the classic case, and the fix there is a TURN relay, not anything on this
-     page. Without this the two look identical from the TV: "ice checking". */
+  // STUN reveals the public address seen by each peer. A hotspot or carrier NAT
+  // can give two interfaces the same public address across different subnets.
   function publicAddressOf(candidateLine) {
     // candidate:<foundation> <component> <transport> <priority> <address> <port> typ <type>
     var text = String(candidateLine).replace(/^a=/, "");
     var parts = /^candidate:\S+ \d+ \S+ \d+ (\S+) \d+ typ (\w+)/.exec(text);
     if (!parts) return null;
-    if (parts[2] !== "srflx" && parts[2] !== "relay") return null;   // host = LAN, tells us nothing
+    if (parts[2] !== "srflx") return null;
     return parts[1];
   }
   function sameNetworkVerdict(mine, theirs) {
     var ours = [], them = [], key;
     for (key in mine) ours.push(key);
     for (key in theirs) them.push(key);
-    if (!ours.length || !them.length) return "net ?";
-    for (var i = 0; i < ours.length; i++) if (theirs[ours[i]]) return "net same (" + ours[i] + ")";
-    return "net different (" + ours[0] + " vs " + them[0] + ")";
+    if (!ours.length || !them.length) return "public address unknown";
+    for (var i = 0; i < ours.length; i++) if (theirs[ours[i]]) return "same public address";
+    return "different public addresses";
   }
   function sdpForOldParsers(sdp) {
     return String(sdp).replace(/^a=extmap-allow-mixed[^\r\n]*\r?\n?/gm, "");
@@ -2991,10 +3017,11 @@
      reports; modern engines return a promise of RTCStatsReport. Handle both. */
   function iceStatsSummary(pc, done) {
     var totals = { pairs: 0 }, rows = [], facts = { writable: false, dtls: "" };
-    var finished = false;
+    var finished = false, collected = false;
     function finish() {
       if (finished) return;
       finished = true;
+      if (!collected) { done("stats unavailable", facts); return; }
       done("pairs " + totals.pairs + (rows.length ? " · " + rows.join(" ; ") : " · no pair detail") +
            " · dtls " + (facts.dtls || "none"), facts);
     }
@@ -3014,35 +3041,40 @@
                   " rx:" + report.stat("bytesReceived"));
       }
     }
-    /* The transport report carries the negotiated DTLS cipher. A writable pair
-       with no cipher is the whole story: the two reached each other and then
-       failed to agree on a secure channel. */
+    // Older engines sometimes expose the DTLS cipher on a transport report.
     function addTransport(report) {
       var kind = report.type || "";
       if (kind.indexOf("omponent") < 0 && kind.indexOf("ransport") < 0) return;
       var cipher = report.stat("googDtlsCipher") || report.stat("dtlsCipher") || "";
       if (cipher) facts.dtls = String(cipher).slice(0, 40);
     }
-    try {
-      var maybe = pc.getStats(function (response) {
-        var list = (response && response.result) ? response.result() : [];
-        for (var i = 0; i < list.length; i++) if (list[i] && list[i].stat) { addLegacy(list[i]); addTransport(list[i]); }
-        finish();
-      });
-      if (maybe && typeof maybe.then === "function") {
-        maybe.then(function (report) {
-          report.forEach(function (s) {
-            if (s.type !== "candidate-pair") return;
-            totals.pairs++;
-            if (rows.length < 3) {
-              rows.push((s.localCandidateId || "?") + "→" + (s.remoteCandidateId || "?") +
-                        " state:" + (s.state || "?") + " rx:" + (s.bytesReceived || 0));
-            }
-          });
+    function legacyStats() {
+      try {
+        pc.getStats(function (response) {
+          var list = response && response.result ? response.result() : [];
+          collected = !!(response && response.result);
+          for (var i = 0; i < list.length; i++) if (list[i] && list[i].stat) { addLegacy(list[i]); addTransport(list[i]); }
           finish();
-        }, finish);
-      }
-    } catch (e) { done("stats unavailable"); finished = true; }
+        });
+      } catch (e) { finish(); }
+    }
+    try {
+      var stats = pc.getStats();
+      if (!stats || typeof stats.then !== "function") { legacyStats(); return; }
+      stats.then(function (report) {
+        if (!report || typeof report.forEach !== "function") { finish(); return; }
+        collected = true;
+        report.forEach(function (s) {
+          if (s.type === "transport") facts.dtls = s.dtlsCipher || s.dtlsState || facts.dtls;
+          if (s.type !== "candidate-pair") return;
+          totals.pairs++;
+          if (s.state === "succeeded") facts.writable = true;
+          if (rows.length < 3) rows.push((s.localCandidateId || "?") + "→" + (s.remoteCandidateId || "?") +
+            " state:" + (s.state || "?") + " rx:" + (s.bytesReceived || 0));
+        });
+        finish();
+      }, finish);
+    } catch (e) { legacyStats(); }
   }
   /* A raw candidate count hides the thing that matters to an old engine: WHAT
      the addresses are. Chrome obfuscates host candidates as "<uuid>.local" mDNS
@@ -3095,16 +3127,17 @@
     }
     return text;
   }
-  function wait(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
 
-  function connect() {
+  function connect(retryingDirectConnection) {
     disconnecting = false;   // fresh attempt — arm the drop handler again
+    wasConnected = false;
     // Filled in as the handshake proceeds so a failure can describe itself on
     // screen (see handshakeSummary, assigned once the peer exists).
     var remoteCandidates = 0, sentCandidates = -1, usedLegacyOffer = false;
     var myPublic = {}, theirPublic = {};
     var offerSdp = "", answerSdp = "", createdAnswer = null;
-    var offerAt = 0, answerAt = 0;   // the sender re-arms 15s after it takes an answer
+    var offerAt = 0, answerAt = 0;
+    var opened = false;
     var handshakeSummary = function () { return "never started"; };
     if (!PeerCtor) {
       fail("This browser has no WebRTC support.");
@@ -3117,15 +3150,18 @@
       return Promise.reject(e);
     }
     pc.ondatachannel = function (e) {
+      if (window.PAGEPC !== pc) return;
       dc = e.channel;
       dc.binaryType = "arraybuffer";
       dc.onmessage = function (ev) {
+        if (window.PAGEPC !== pc) return;
         if (typeof ev.data === "string") { try { onControl(JSON.parse(ev.data)); } catch (x) {} }
         else onBody(ev.data);
       };
       dc.onopen = function () {
+        if (window.PAGEPC !== pc) return;
+        opened = true;
         wasConnected = true;
-        everOpened = true;
         reconnecting = false;   // reconnected — stop the loop and drop the overlay now
         hideReconnect();
         panel.querySelector(".spinner").style.display = "none";
@@ -3143,7 +3179,7 @@
           } catch (x) {}
         });
       };
-      dc.onclose = function () { handleDrop(); };
+      dc.onclose = function () { if (window.PAGEPC === pc && opened) handleDrop(); };
     };
     window.PAGEPC = pc;   // QA observable
     /* A television has no console, so when the handshake fails the page has to
@@ -3193,17 +3229,18 @@
     // dead link surfaces through the ice state / channel close instead.
     pc.onconnectionstatechange = function () {
       window.PLEXCAST_ICE_LOG.push(nowMs() % 100000 + " conn:" + pc.connectionState);
-      if (pc.connectionState !== "failed") return;
+      if (window.PAGEPC !== pc || pc.connectionState !== "failed") return;
       // Failing BEFORE a channel ever opened is a NAT-traversal problem; failing
       // after means the sender vanished (app quit, network drop) — go back to
       // listening so we're castable again.
-      if (wasConnected) handleDrop();
-      else fail("Couldn’t establish a direct connection (this network may need TURN).");
+      if (opened) handleDrop();
     };
 
-    setStatus("Connecting…", "Fetching connection info");
+    setStatus("Connecting…", retryingDirectConnection ? "Waiting for Portage to retry" : "Fetching connection info");
     var signalOffer = null;
-    return getOffer().then(function (offer) {
+    var signal = signalForRoom();
+    function superseded() { return window.PAGEPC !== pc || signal.closed; }
+    return signal.waitForOffer(retryingDirectConnection ? HANDSHAKE_TIMEOUT_MS + 5000 : 20000).then(function (offer) {
       signalOffer = offer;
       offerAt = nowMs();
       trace("getOffer ok len=" + offer.sdp.length);
@@ -3248,6 +3285,7 @@
         };
       });
     }).then(function () {
+      if (superseded()) throw { handled: true };
       setStatus("Connecting…", "Handing back the answer");
       // What the sender actually receives. Gathering is capped at 4s above, so
       // a slow engine can post an answer carrying fewer candidates than it
@@ -3258,7 +3296,9 @@
         if (usedLegacyOffer) throw new Error("This TV's browser declined the data connection the app needs.");
         preferLegacyOffer = true;
         trace("answer declined the data channel - answering again with the legacy DTLS/SCTP offer");
-        if (activeSignal && signalOffer) activeSignal.offers.unshift(signalOffer);
+        if (signal.latestGeneration === signalOffer.generation) {
+          signal.offers = [signalOffer];
+        }
         try { pc.close(); } catch (x) {}
         throw { retry: true, why: "the browser declined the data channel in the modern offer" };
       }
@@ -3267,42 +3307,48 @@
       // and agreeing with it on the mid/BUNDLE token as well as the m= proto.
       answerSdp = alignAnswerToOffer(localSdp, offerSdp);
       if (answerSdp !== localSdp) trace("answer realigned to the offer before posting");
-      return postAnswer(encode({ type: (pc.localDescription && pc.localDescription.type) || "answer",
-                                 sdp: answerSdp }), signalOffer.generation);
+      return signal.answer(signalOffer.generation,
+          encode({ type: (pc.localDescription && pc.localDescription.type) || "answer", sdp: answerSdp }));
     }).then(function () {
       answerAt = nowMs();
       trace("answer posted for room " + room.slice(0, 8) +
             " after " + Math.round(answerAt - offerAt) + "ms");
-      // Give ICE its normal connection window. The sender acknowledges and clears
-      // the generation over its own socket; if ICE still does not open, its
-      // handshake watchdog publishes a fresh generation and this socket receives
-      // it without polling.
-      return wait(12000);
+      if (!opened && !superseded()) {
+        setStatus("Connecting…", "Opening a direct connection to Portage");
+      }
+      var deadline = nowMs() + HANDSHAKE_TIMEOUT_MS;
+      return new Promise(function (resolve) {
+        function check() {
+          var next = signal.latestGeneration;
+          if (opened || superseded() || (next && next !== signalOffer.generation) ||
+              pc.iceConnectionState === "failed" || pc.connectionState === "failed" || nowMs() >= deadline) {
+            resolve();
+          } else setTimeout(check, 250);
+        }
+        check();
+      });
     }).then(function () {
-      if (wasConnected) return;
+      if (opened || superseded()) return;
+      var newer = signal.latestGeneration;
+      if (newer && newer !== signalOffer.generation) {
+        throw { retry: true, directFailure: true, why: "Portage replaced the offer before the direct connection opened." };
+      }
       return new Promise(function (res) {
         iceStatsSummary(pc, function (text, facts) { res({ text: text, facts: facts || {} }); });
       }).then(function (result) {
         var stats = result.text, facts = result.facts;
-        /* Reaching each other and then failing is not a network problem, and
-           saying "couldn't connect" for it sends people to the router. A pair
-           that went writable means ICE succeeded; no DTLS cipher after that
-           means the secure handshake did not. On a 2017 TV that is a version
-           floor, not a fault: this engine offers DTLS 1.0 and the sender's
-           libwebrtc dropped everything below 1.2, so nothing either end can be
-           told will make them agree. Name it, and point at the path that works. */
-        if (facts.writable && !facts.dtls && !everOpened) {
-          fail("This TV reached the app, but its browser is too old to finish the " +
-               "secure handshake (it offers DTLS 1.0; the app needs 1.2 or newer). " +
-               "Cast to this TV on the same Wi-Fi instead.");
-          throw { handled: true, why: stats };
-        }
+        if (opened || superseded()) return;
         var why = handshakeSummary() + " | " + stats;
         trace("retry: answer sent but ICE never connected — " + why);
-        try { pc.close(); } catch (x) {}
-        dc = null;
-        throw { retry: true, why: why };
+        throw { retry: true, why: why, directFailure: true, reachedPeer: facts.writable };
       });
+    }).catch(function (error) {
+      if (opened || window.PAGEPC !== pc) return;
+      window.PAGEPC = null;
+      try { pc.close(); } catch (x) {}
+      dc = null;
+      if (signal.closed) return;
+      throw error;
     });
   }
 
@@ -3314,6 +3360,9 @@
   function describeFailure(e) {
     if (!e) return "unknown error";
     if (typeof e === "string") return e;
+    if (e.directFailure) return (e.reachedPeer ? "The devices reached each other, but the casting channel didn’t open." :
+      "The phone and this screen couldn’t open a direct connection.") +
+      " If this screen uses your phone’s hotspot or Wi-Fi, choose Local only in Portage and open the address it shows.";
     if (e.why) return "the connection never opened — " + e.why;
     if (e.message) return String(e.message);
     try {
@@ -3323,7 +3372,7 @@
     return String(e);
   }
 
-  function start(attempt) {
+  function start(attempt, directFailure) {
     // connect() does real work — constructing the peer, reading its
     // capabilities — BEFORE it returns a promise, and on an old engine any of
     // that can throw SYNCHRONOUSLY. Calling .catch() straight off the call
@@ -3332,14 +3381,14 @@
     // looking like a connection that was merely slow. Normalise to a promise so
     // every failure, sync or async, lands on the same "Can't connect".
     var attempted;
-    try { attempted = connect(); } catch (e) { attempted = Promise.reject(e); }
+    try { attempted = connect(!!directFailure); } catch (e) { attempted = Promise.reject(e); }
     attempted.catch(function (e) {
       if (e && e.handled) return;   // already explained on screen
       if (e && e.retry && attempt < 4) {
         setStatus("Connecting…", "Trying again…");
-        start(attempt + 1);
+        start(attempt + 1, e.directFailure ? e : directFailure);
       } else {
-        fail(describeFailure(e));
+        fail(describeFailure(e && e.waitingForOffer && directFailure ? directFailure : e));
       }
     });
   }

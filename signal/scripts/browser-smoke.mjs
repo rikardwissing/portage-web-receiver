@@ -102,7 +102,12 @@ try {
         this.localDescription = null;
       }
       setRemoteDescription(description) { this.remoteDescription = description; return Promise.resolve(); }
-      createAnswer() { return Promise.resolve({ type: "answer", sdp: "browser-answer" }); }
+      async createAnswer() {
+        if (this.remoteDescription.sdp === "slow-offer") {
+          await new Promise((resolve) => { window.finishSlowAnswer = resolve; });
+        }
+        return { type: "answer", sdp: "browser-answer" };
+      }
       setLocalDescription(description) { this.localDescription = description; return Promise.resolve(); }
       close() {}
     }
@@ -110,6 +115,7 @@ try {
   });
 
   const page = await context.newPage();
+  await page.clock.install();
   await page.goto(`${receiverOrigin}/?sig=${encodeURIComponent(workerOrigin)}`);
   await page.evaluate(() => localStorage.setItem("plexcast.pairs", JSON.stringify([
     { id: "browser-room", name: "Browser smoke sender" },
@@ -137,7 +143,60 @@ try {
          "landing never observed the pushed offer");
   assert(await page.evaluate(() => window.PLEXCAST_POLLS === undefined),
          "receiver unexpectedly started the old polling loop");
+  await page.locator("#status").filter({ hasText: "Opening a direct connection" }).waitFor();
+  const answeringPeer = await page.evaluateHandle(() => window.PAGEPC);
+  await page.clock.fastForward(18_000);
+  assert(await answeringPeer.evaluate((peer) => window.PAGEPC === peer),
+         "the receiver discarded a slow connection after accepting the answer");
+  await answeringPeer.evaluate((peer) => { peer.iceConnectionState = "failed"; });
+  await page.clock.fastForward(1000);
+  await page.locator("#status").filter({ hasText: "Waiting for Portage to retry" }).waitFor();
+  await page.clock.fastForward(51_000);
+  await page.locator("#status").filter({ hasText: "Local only" }).waitFor();
   sender.socket.close();
+
+  // A phone can replace or withdraw an offer while a TV is gathering ICE.
+  // Exercise both the locally known replacement and a rejection by the room.
+  for (const replaceBeforeAnswer of [true, false]) {
+    const room = replaceBeforeAnswer ? "changing-offer" : "withdrawn-offer";
+    const tv = await context.newPage();
+    const sentAnswers = [];
+    const received = [];
+    tv.on("websocket", (ws) => {
+      ws.on("framesent", ({ payload }) => {
+        const message = JSON.parse(String(payload));
+        if (message.type === "answer") sentAnswers.push(message.generation);
+      });
+      ws.on("framereceived", ({ payload }) => received.push(JSON.parse(String(payload))));
+    });
+    await tv.goto(`${receiverOrigin}/?sig=${encodeURIComponent(workerOrigin)}#${room}`);
+    await waitFor(() => received.some((m) => m.type === "ready"), "TV signaling socket never opened");
+    const phone = openSocket(`ws://127.0.0.1:8799/rtc/ws/${room}?role=sender&session=cast-smoke`);
+    await phone.opened;
+    await phone.next();
+    await phone.next();
+    const publish = (generation, sdp) => phone.socket.send(JSON.stringify({
+      type: "offer", generation, sdp: Buffer.from(JSON.stringify({ type: "offer", sdp })).toString("base64"),
+    }));
+    publish("old", "slow-offer");
+    await tv.waitForFunction(() => typeof window.finishSlowAnswer === "function", null, { timeout: 5000 });
+    if (replaceBeforeAnswer) publish("new", "replacement");
+    else phone.socket.send(JSON.stringify({ type: "clear", generation: "old" }));
+    assert((await phone.next()).generation === "old", "initial offer was not acknowledged");
+    const changed = await phone.next();
+    assert(changed.action === (replaceBeforeAnswer ? "offer" : "clear"), "room did not update its current offer");
+    if (replaceBeforeAnswer) await waitFor(() => received.some((m) => m.type === "offer" && m.generation === "new"), "TV missed replacement");
+    await tv.evaluate(() => window.finishSlowAnswer());
+    if (!replaceBeforeAnswer) {
+      await waitFor(() => received.some((m) => m.code === "stale_generation"), "room did not reject the withdrawn offer");
+      publish("new", "replacement");
+    }
+    await waitFor(() => sentAnswers.includes("new"), "the TV did not promptly answer the current offer", 6000);
+    assert(!replaceBeforeAnswer || !sentAnswers.includes("old"), "the TV answered an offer it knew was obsolete");
+    await tv.locator("#status").filter({ hasText: "Opening a direct connection" }).waitFor({ timeout: 3000 });
+    phone.socket.close();
+    await tv.close();
+  }
 
   const outage = await context.newPage();
   await outage.goto(`${receiverOrigin}/?sig=${encodeURIComponent("http://127.0.0.1:1")}`);
