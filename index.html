@@ -32,6 +32,8 @@
   @media (min-width: 1280px) { #stage { padding: 5vh 6vw; } }
   video { position: fixed; top: 0; left: 0; right: 0; bottom: 0; width: 100%; height: 100%;
     background: #000; object-fit: contain; }
+  #fireplace { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain;
+    background: #000; image-rendering: pixelated; }
   .hidden { display: none !important; }
 
   /* The branded card shared by the connecting + code-entry states. */
@@ -401,6 +403,7 @@
        id="receiver-version"></div>
 
   <div id="stage">
+    <canvas id="fireplace" class="hidden" aria-label="Animated fireplace"></canvas>
     <video id="v" class="hidden" playsinline controls></video>
     <div id="buffering"><div class="puck"><div class="ring"></div></div></div>
 
@@ -541,16 +544,18 @@
      2026-08-13.12" while executing the .11 engine, which sent me chasing a
      performance result the deployed code could not have produced. A version
      that doesn't prove which code ran is worse than none. -->
-<script src="tv-polyfills.js?v=2026-12-04.1"></script>
-<script src="mp4box.all.min.js?v=2026-12-04.1"></script>
+<script src="tv-polyfills.js?v=2026-12-11.1"></script>
+<script src="fireplace.js?v=2026-12-11.1"></script>
+<script src="fireplace-canvas.js?v=2026-12-11.1"></script>
+<script src="mp4box.all.min.js?v=2026-12-11.1"></script>
 <!-- The MSE engine, shared verbatim with the LAN receiver: hand-built init
      segments, keyframe-cut fragments, per-SourceBuffer mfhd sequences. -->
-<script src="tv-mse.js?v=2026-12-04.1"></script>
-<script src="mkv-engine.js?v=2026-12-04.1"></script>
-<script src="tv-capabilities.js?v=2026-12-04.1"></script>
-<script src="subtitle-text.js?v=2026-12-04.1"></script>
-<script src="subtitle-pictures.js?v=2026-12-04.1"></script>
-<script src="watch-lines.js?v=2026-12-04.1"></script>
+<script src="tv-mse.js?v=2026-12-11.1"></script>
+<script src="mkv-engine.js?v=2026-12-11.1"></script>
+<script src="tv-capabilities.js?v=2026-12-11.1"></script>
+<script src="subtitle-text.js?v=2026-12-11.1"></script>
+<script src="subtitle-pictures.js?v=2026-12-11.1"></script>
+<script src="watch-lines.js?v=2026-12-11.1"></script>
 <script>
 (function () {
   "use strict";
@@ -664,6 +669,7 @@
   // device again: a paired page goes back to listening, a code/deep-link page
   // reloads bare to the code entry.
   function giveUp() {
+    stopFireplace();
     if (resumeListening) resumeListening();
     else location.href = location.pathname;
   }
@@ -671,7 +677,7 @@
   /* Bumped on every receiver change — the corner badge and the hello both
      carry it, so "is the TV running the latest?" is answerable at a glance
      (and from the sender's diagnostics log). */
-  window.RECEIVER_VERSION = "2026-12-04.1";
+  window.RECEIVER_VERSION = "2026-12-11.1";
   /* Fill the badge HERE, not from an inline script beside the div — that one
      ran before this block defined the version and stamped an empty corner. */
   try { document.getElementById("receiver-version").textContent = window.RECEIVER_VERSION; } catch (e) {}
@@ -719,6 +725,48 @@
     } catch (e) {}
   }
   var h1 = panel.querySelector("h1");
+  var hearth = document.getElementById("fireplace");
+  var firePlayer = window.PortageFireplaceCanvas && window.PortageFireplaceCanvas(hearth, window.PortageFireplace);
+  var fireRequest = null;
+
+  function stopFireplace() {
+    cancelRequest(fireRequest);
+    fireRequest = null;
+    if (firePlayer) firePlayer.stop();
+    hearth.classList.add("hidden");
+  }
+
+  function drawFireplace(m, scene) {
+    var renderer = window.PortageFireplace.create(scene);
+    if (!renderer) return false;
+    firePlayer.start(renderer, m.startTime, m.paused);
+    showVideo();
+    v.classList.add("hidden");
+    hearth.classList.remove("hidden");
+    sendStatus();
+    return true;
+  }
+
+  function loadFireplace(m) {
+    if (!firePlayer || !m.fireplaceScene) return false;
+    if (m.fireplaceScene.resource !== "scene.json") {
+      try { return drawFireplace(m, m.fireplaceScene); } catch (e) { stopFireplace(); return false; }
+    }
+    // A detailed scene rides the existing chunked byte channel, just like a playlist.
+    fetchOverChannel("/made/scene.json", {onId: function (id) { fireRequest = id; }}).then(function (r) {
+      if (currentMedia !== m || stopped) return;
+      fireRequest = null;
+      if (r.data.length > 128 * 1024 || !drawFireplace(m, JSON.parse(decodeText(r.data)))) {
+        throw new Error("Unsupported fireplace");
+      }
+    }).catch(function () {
+      if (currentMedia !== m || stopped) return;
+      fireRequest = null;
+      m.fireplaceScene = null;
+      loadMedia(m);
+    });
+    return true;
+  }
 
   function setStatus(main, sub) { if (main) h1.textContent = main; if (sub !== undefined) statusEl.textContent = sub; }
   /* The version badge belongs to the idle faces — over video it's clutter. */
@@ -1214,9 +1262,17 @@
         break;
       case "load": upNextHide(); loadMedia(obj); break;
       case "upNext": if (obj.hide) upNextHide(); else upNextShow(obj); break;
-      case "play": if (currentMedia) currentMedia.paused = false; v.play().catch(function () {}); break;
+      case "play":
+        if (currentMedia) currentMedia.paused = false;
+        if (firePlayer && firePlayer.active()) { firePlayer.play(); sendStatus(); }
+        else if (fireRequest === null) v.play().catch(function () {});
+        break;
       case "stats": try { if (channelReady()) dc.send(JSON.stringify(statsReply())); } catch (x) {} break;
-      case "pause": if (currentMedia) currentMedia.paused = true; v.pause(); break;
+      case "pause":
+        if (currentMedia) currentMedia.paused = true;
+        if (firePlayer && firePlayer.active()) { firePlayer.pause(); sendStatus(); }
+        else v.pause();
+        break;
       case "seek": if (obj.time != null) { try { v.currentTime = obj.time; } catch (e) {} } break;
       case "dropAhead": dropAhead(); break;
       case "volume": if (obj.value != null) { try { v.volume = obj.value; } catch (e) {} } break;
@@ -1567,6 +1623,8 @@
   function clearRetryWait() { if (retryWait) { clearTimeout(retryWait); retryWait = null; } }
 
   function stopMedia() {
+    stopFireplace();
+    currentMedia = null;
     clearRetryWait();
     if (watchLines) watchLines.clear();
     clearStall();
@@ -2242,6 +2300,7 @@
     currentMedia = m;            // remembered so an audio switch can rebuild from it
     lastDecoded = null;
     currentGen = m.gen || 0;     // now the current load; new statuses carry this
+    if (loadFireplace(m)) return;
     // Start on the subtitle the sender picked (the user's choice for this file,
     // = the sender menu), else off. Sticky applySubtitles enables it on load.
     wantedSubtitle = (m.subtitleTypeIndex != null) ? m.subtitleTypeIndex : -1;
@@ -2825,7 +2884,9 @@
     // status whose gen isn't the current load, so its loader doesn't vanish.
     var s = { t: "status", gen: currentGen, position: v.currentTime || 0, duration: v.duration || 0, paused: v.paused,
               buffering: (!v.paused && v.readyState < 3) };
-    if (extra) for (var k in extra) s[k] = extra[k];
+    if (firePlayer && firePlayer.active()) {
+      s.position = firePlayer.position(); s.duration = 0; s.paused = firePlayer.paused(); s.buffering = false;
+    } else if (extra) for (var k in extra) s[k] = extra[k];
     dc.send(JSON.stringify(s));
   }
   v.addEventListener("timeupdate", function () { sendStatus(); });
